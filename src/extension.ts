@@ -4,6 +4,7 @@ import axios from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import * as crypto from 'crypto';
 import { spawn, spawnSync } from 'child_process';
 
 // ============================================================
@@ -11,6 +12,14 @@ import { spawn, spawnSync } from 'child_process';
 // ============================================================
 
 const MAX_HTTP_BODY = 5 * 1024 * 1024; // 5MB cap on /api/* request bodies
+
+/** Sanitise an error for external HTTP responses — never leak filesystem paths or stack traces. */
+function _safeHttpError(e: any): string {
+    if (e?.message === 'BODY_TOO_LARGE') return 'Request body too large';
+    const msg = String(e?.message || e || '');
+    if (/ENOENT|EACCES|EPERM|\/home\/|\/Users\/|\\Users\\|node_modules/i.test(msg)) return 'Internal server error';
+    return msg.slice(0, 200);
+}
 const MAX_STREAM_BUFFER = 2 * 1024 * 1024; // 2MB cap on per-stream line buffer
 const MAX_FILE_NAME_LEN = 200;
 
@@ -3480,7 +3489,7 @@ h1{font-size:22px;font-weight:700;color:#ef4444;margin-bottom:10px;text-shadow:0
 <div class="brand">Connect · AI Solopreneur OS</div>
 <div class="icon">🔴</div>
 <h1>인증 실패</h1>
-<div class="err">${err}</div>
+<div class="err">${String(err).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c] || c))}</div>
 <p class="msg">Connect AI로 돌아가서 다시 시도해주세요.</p>
 <p class="hint">이 탭은 닫아도 됩니다.</p>
 </div>
@@ -8004,7 +8013,9 @@ export function activate(context: vscode.ExtensionContext) {
     // ==========================================
     try {
         const server = http.createServer((req, res) => {
-            res.setHeader('Access-Control-Allow-Origin', '*'); 
+            const reqOrigin = req.headers.origin || '';
+            const isLocalOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(reqOrigin);
+            res.setHeader('Access-Control-Allow-Origin', isLocalOrigin ? reqOrigin : 'http://127.0.0.1:4825');
             res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
             res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
@@ -8025,8 +8036,6 @@ export function activate(context: vscode.ExtensionContext) {
                     msg: 'Connect AI Bridge Ready',
                     app: 'connect-ai-bridge',
                     version: _CONNECT_AI_VERSION,
-                    pid: process.pid,
-                    config: getConfig(),
                     brain: { fileCount: brainCount, enabled: provider._brainEnabled }
                 }));
             }
@@ -8064,7 +8073,7 @@ export function activate(context: vscode.ExtensionContext) {
                     } catch (e: any) {
                         const status = e.message === 'BODY_TOO_LARGE' ? 413 : 500;
                         res.writeHead(status, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: _safeHttpError(e) }));
                     }
                 })();
             }
@@ -8139,7 +8148,7 @@ export function activate(context: vscode.ExtensionContext) {
                     } catch (e: any) {
                         const status = e.message === 'BODY_TOO_LARGE' ? 413 : 500;
                         res.writeHead(status, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: _safeHttpError(e) }));
                     }
                 })();
             }
@@ -8200,7 +8209,7 @@ export function activate(context: vscode.ExtensionContext) {
                         }
                     } catch (e: any) {
                         res.writeHead(500);
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: _safeHttpError(e) }));
                     }
                 })();
             }
@@ -8289,7 +8298,7 @@ export function activate(context: vscode.ExtensionContext) {
                     } catch (e: any) {
                         const status = e.message === 'BODY_TOO_LARGE' ? 413 : 500;
                         res.writeHead(status, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: _safeHttpError(e) }));
                     }
                 })();
             }
@@ -8375,7 +8384,7 @@ export function activate(context: vscode.ExtensionContext) {
                     } catch (e: any) {
                         const status = e.message === 'BODY_TOO_LARGE' ? 413 : 500;
                         res.writeHead(status, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: _safeHttpError(e) }));
                     }
                 })();
             }
@@ -8465,7 +8474,7 @@ export function activate(context: vscode.ExtensionContext) {
                     } catch (e: any) {
                         const status = e.message === 'BODY_TOO_LARGE' ? 413 : 500;
                         res.writeHead(status, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ error: e.message }));
+                        res.end(JSON.stringify({ error: _safeHttpError(e) }));
                     }
                 })();
             }
@@ -12398,7 +12407,7 @@ async function startYouTubeOAuthFlow(): Promise<{ ok: boolean; message: string }
         return { ok: false, message: `먼저 \`_agents/youtube/config.md\`에 다음 두 줄 추가하세요:\n${YT_OAUTH_CLIENT_ID_KEY}: <Google Cloud Console OAuth 2.0 Client ID>\n${YT_OAUTH_CLIENT_SECRET_KEY}: <Client Secret>\n\n생성: console.cloud.google.com → APIs & Services → Credentials → OAuth 2.0 Client ID (Web application). Authorized redirect URI에 ${YT_OAUTH_REDIRECT} 등록.` };
     }
     return new Promise((resolve) => {
-        const state = Math.random().toString(36).slice(2, 12);
+        const state = crypto.randomBytes(16).toString('hex');
         const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?'
             + new URLSearchParams({
                 client_id: cl.id,
@@ -12456,7 +12465,7 @@ async function startYouTubeOAuthFlow(): Promise<{ ok: boolean; message: string }
                     resolve({ ok: true, message: '✅ YouTube OAuth 연결 완료. Analytics 데이터 활성화.' });
                 }
             } catch (e: any) {
-                res.writeHead(500); res.end('OAuth error: ' + (e?.message || e));
+                res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('OAuth error. Please try again.');
                 if (!resolved) { resolved = true; clearTimeout(timer); try { server?.close(); } catch {} resolve({ ok: false, message: `OAuth 교환 실패: ${e?.message || e}` }); }
             }
         });
