@@ -5,6 +5,31 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { spawn, spawnSync } from 'child_process';
+import {
+    safeReadText as _safeReadTextUtil,
+    readJsonSafe,
+    writeJsonSafe,
+    ensureDirSync,
+} from './utils/fs-utils';
+import {
+    isLMStudioEngine as _isLMStudioEngineUtil,
+    queryOllamaModels,
+    queryLMStudioModels,
+    detectAllModels,
+    probeModelOnEngine,
+    OLLAMA_DEFAULT_URL,
+    LMSTUDIO_DEFAULT_URL,
+} from './utils/llm-provider';
+import {
+    loadYoutubeConfig,
+    fetchChannelSummary as fetchChannelSummaryUtil,
+    fetchRecentVideos as fetchRecentVideosUtil,
+} from './utils/youtube-api';
+import type { ChannelSummary, VideoSummary, YouTubeConfig } from './utils/youtube-api';
+import {
+    refreshGoogleAccessToken,
+    exchangeGoogleAuthCode,
+} from './utils/google-oauth';
 
 // ============================================================
 // Security helpers
@@ -688,14 +713,8 @@ function getConfig() {
    || ollamaBase.includes('v1')` 가 13군데 동일하게 박혀 있었음. LM Studio가
    포트나 경로 컨벤션을 바꾸면 13곳 모두 고쳐야 했고, 한 곳을 빠뜨리면
    다른 엔진으로 라우팅되는 사고. 한 함수로 통합. */
-function _isLMStudioEngine(ollamaBase: string): boolean {
-    /* v2.89.98 — 진짜 원인 잡힘! v2.89.91 sed 일괄 치환이 이 함수의 본체까지
-       `_isLMStudioEngine(ollamaBase)`로 바꿔버려 자기 자신을 무한 호출 →
-       Maximum call stack. 사용자가 chat·corp 양쪽 모드에서 어떤 LLM 호출도
-       이 헬퍼를 거치니 전 라인이 마비됐었음. 원래 로직 복원: 1234 포트 또는
-       /v1 경로면 LM Studio. */
-    return ollamaBase.includes('1234') || ollamaBase.includes('v1');
-}
+/** @deprecated Use `_isLMStudioEngineUtil` (from utils/llm-provider) directly in new code. */
+const _isLMStudioEngine = _isLMStudioEngineUtil;
 
 /* v2.89.66 — _getBrainDir, _isBrainDirExplicitlySet, getCompanyDir, COMPANY_SUBDIR,
    _expandTilde, _resolvePathInput 모두 ./paths.ts 로 이동. 모듈 간 import 일원화. */
@@ -1068,15 +1087,8 @@ function getCompanyDay(): number {
 
 function updateCompanyMetrics(updates: any) {
     try {
-        const brain = _getBrainDir();
-        /* v2.89.25 — 디렉토리 없으면 만들고 쓰기. 이전엔 brain 디렉토리가 첫 활성화
-           시점에 없을 수 있어서 write 조용히 실패 → foundedAt 영원히 영속화 안 됨 →
-           Day 카운터 매번 1로 재설정. */
-        try { fs.mkdirSync(brain, { recursive: true }); } catch { /* ignore */ }
-        const file = path.join(brain, 'company_state.json');
-        const s = getCompanyMetrics();
-        Object.assign(s, updates);
-        fs.writeFileSync(file, JSON.stringify(s, null, 2));
+        const file = path.join(_getBrainDir(), 'company_state.json');
+        writeJsonSafe(file, updates, true);
     } catch (e: any) {
         console.warn('[updateCompanyMetrics] write failed:', e?.message || e);
     }
@@ -1138,12 +1150,8 @@ function _activeJsonPath(): string {
 }
 
 function readHiredAgents(): Record<string, { hiredAt: string }> {
-  try {
-    const p = _hiredJsonPath();
-    if (!fs.existsSync(p)) return {};
-    const data = JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
-    return (data && typeof data === 'object') ? data : {};
-  } catch { return {}; }
+  const data = readJsonSafe(_hiredJsonPath());
+  return (data && typeof data === 'object') ? data : {};
 }
 
 function isAgentHired(id: string): boolean {
@@ -1155,13 +1163,7 @@ function isAgentHired(id: string): boolean {
 
 function markAgentHired(id: string): boolean {
   try {
-    const dir = path.join(getCompanyDir(), '_shared');
-    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
-    const f = _hiredJsonPath();
-    let cur: Record<string, any> = {};
-    try { cur = JSON.parse(fs.readFileSync(f, 'utf-8') || '{}'); } catch { /* malformed */ }
-    cur[id] = { hiredAt: new Date().toISOString() };
-    fs.writeFileSync(f, JSON.stringify(cur, null, 2));
+    writeJsonSafe(_hiredJsonPath(), { [id]: { hiredAt: new Date().toISOString() } }, true);
     /* PIN 통과한 에이전트는 자동으로 active 등록 */
     setAgentActive(id, true);
     return true;
@@ -1187,11 +1189,7 @@ function readActiveAgents(): Record<string, { activatedAt: string }> {
         for (const id of OPTIONAL_AGENTS_DEFAULT) {
           seed[id] = { activatedAt: new Date().toISOString() };
         }
-        try {
-          const dir = path.join(getCompanyDir(), '_shared');
-          try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
-          fs.writeFileSync(p, JSON.stringify(seed, null, 2));
-        } catch { /* readonly fs */ }
+        try { writeJsonSafe(p, seed); } catch { /* readonly fs */ }
         return seed;
       }
       /* v2.89.110 — 새 사용자: DEFAULT_ON 4명을 시드로 활성화. 첫 진입에 회사 모드
@@ -1200,14 +1198,10 @@ function readActiveAgents(): Record<string, { activatedAt: string }> {
       for (const id of DEFAULT_ON_AGENTS) {
         seed[id] = { activatedAt: new Date().toISOString(), seeded: true };
       }
-      try {
-        const dir = path.join(getCompanyDir(), '_shared');
-        try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
-        fs.writeFileSync(p, JSON.stringify(seed, null, 2));
-      } catch { /* readonly fs */ }
+      try { writeJsonSafe(p, seed); } catch { /* readonly fs */ }
       return seed;
     }
-    const data = JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
+    const data = readJsonSafe(p);
     if (!data || typeof data !== 'object') return {};
     /* v2.89.109 — ALWAYS_ON 축소(CEO만)에 따른 2차 마이그레이션. v2.89.107 사용자는
        active.json에 _migrated:true 만 있고 OPTIONAL 4명만 활성화돼있을 수 있음. 그 경우
@@ -1224,7 +1218,7 @@ function readActiveAgents(): Record<string, { activatedAt: string }> {
       }
       data._migrated_v2 = true;
       if (touched) {
-        try { fs.writeFileSync(p, JSON.stringify(data, null, 2)); } catch { /* ignore */ }
+        try { writeJsonSafe(p, data); } catch { /* ignore */ }
       }
     }
     /* v2.89.156 — 모든 OPTIONAL agents 기본 ON. 종합 보고서 (유튜브+매출) 같은 합성 명령
@@ -1238,11 +1232,7 @@ function readActiveAgents(): Record<string, { activatedAt: string }> {
         }
       }
       data._migrated_v3 = true;
-      if (touched) {
-        try { fs.writeFileSync(p, JSON.stringify(data, null, 2)); } catch { /* ignore */ }
-      } else {
-        try { fs.writeFileSync(p, JSON.stringify(data, null, 2)); } catch { /* ignore */ }
-      }
+      try { writeJsonSafe(p, data); } catch { /* ignore */ }
     }
     return data;
   } catch { return {}; }
@@ -1265,18 +1255,15 @@ function isAgentActive(id: string): boolean {
 
 function setAgentActive(id: string, active: boolean): boolean {
   try {
-    const dir = path.join(getCompanyDir(), '_shared');
-    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
     const f = _activeJsonPath();
-    let cur: Record<string, any> = {};
-    try { cur = JSON.parse(fs.readFileSync(f, 'utf-8') || '{}'); } catch { /* malformed */ }
+    const cur = readJsonSafe(f);
     if (active) {
       cur[id] = { activatedAt: new Date().toISOString() };
     } else {
       delete cur[id];
     }
     cur._migrated = true;
-    fs.writeFileSync(f, JSON.stringify(cur, null, 2));
+    writeJsonSafe(f, cur);
     return true;
   } catch { return false; }
 }
@@ -1320,11 +1307,7 @@ function _maybeRecommendCoderModel(webview: vscode.Webview) {
     try { webview.postMessage({ type: 'systemNote', value: note }); } catch { /* ignore */ }
     /* 플래그 기록 — active.json 은 사실 mixed type (메타 키 _migrated 등) 보관 가능 */
     (active as any)._coder_recommended = true;
-    try {
-      const dir = path.join(getCompanyDir(), '_shared');
-      try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
-      fs.writeFileSync(_activeJsonPath(), JSON.stringify(active, null, 2));
-    } catch { /* readonly fs */ }
+    try { writeJsonSafe(_activeJsonPath(), active); } catch { /* readonly fs */ }
   } catch { /* never block */ }
 }
 
@@ -1443,37 +1426,9 @@ function _autoOrchestrateModelMap(installed: { id: string; backend: string }[]):
    양 엔진 둘 다 띄운 사용자(드물지만) 위해 fallback: 활성 엔진이 비어있으면
    다른 엔진도 시도. */
 async function listInstalledModels(): Promise<{ id: string; backend: 'ollama' | 'lmstudio' }[]> {
-  const out: { id: string; backend: 'ollama' | 'lmstudio' }[] = [];
   const { ollamaBase } = getConfig();
-  const isLMStudio = _isLMStudioEngine(ollamaBase);
-  const queryOllama = async () => {
-    try {
-      const r = await axios.get('http://127.0.0.1:11434/api/tags', { timeout: 1500 });
-      const models = r.data?.models || [];
-      for (const m of models) {
-        if (m?.name) out.push({ id: m.name, backend: 'ollama' });
-      }
-    } catch { /* ollama not running */ }
-  };
-  const queryLMStudio = async () => {
-    try {
-      const r = await axios.get('http://127.0.0.1:1234/v1/models', { timeout: 1500 });
-      const models = r.data?.data || [];
-      for (const m of models) {
-        if (m?.id) out.push({ id: m.id, backend: 'lmstudio' });
-      }
-    } catch { /* LM Studio not running */ }
-  };
-  /* 활성 엔진만 쿼리. */
-  if (isLMStudio) {
-    await queryLMStudio();
-    /* LM Studio가 비어있고 Ollama가 살아있으면 fallback (양쪽 다 써본 사용자 케이스) */
-    if (out.length === 0) await queryOllama();
-  } else {
-    await queryOllama();
-    if (out.length === 0) await queryLMStudio();
-  }
-  return out;
+  const preferred = _isLMStudioEngine(ollamaBase) ? 'lmstudio' : 'ollama';
+  return detectAllModels(preferred, { timeout: 1500 });
 }
 
 /* v2.89.14 / v2.89.39 — 회사 이름 동적 치환. 프롬프트 상수에 \`{{COMPANY}}\` 플레이스홀더를
@@ -1884,20 +1839,18 @@ function _telegramLockPath(): string {
      있어서 안티그래비티 창마다 다른 워크스페이스면 락도 따로따로 → 두 창이
      독립적으로 폴링. ~/.connect-ai-brain/ 는 모든 창이 공유하는 단일 위치. */
   const userBrain = path.join(os.homedir(), '.connect-ai-brain');
-  try { fs.mkdirSync(userBrain, { recursive: true }); } catch { /* ignore */ }
+  ensureDirSync(userBrain);
   return path.join(userBrain, '.telegram_poll.lock');
 }
 function _telegramOffsetPath(): string {
   /* 같은 이유로 offset도 유저 레벨 파일에 저장. globalState 의존 X. */
   const userBrain = path.join(os.homedir(), '.connect-ai-brain');
-  try { fs.mkdirSync(userBrain, { recursive: true }); } catch { /* ignore */ }
+  ensureDirSync(userBrain);
   return path.join(userBrain, '.telegram_offset.json');
 }
 function _readTelegramOffset(): number {
   try {
-    const p = _telegramOffsetPath();
-    if (!fs.existsSync(p)) return 0;
-    const data = JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
+    const data = readJsonSafe(_telegramOffsetPath());
     return Number(data.offset) || 0;
   } catch { return 0; }
 }
@@ -1913,7 +1866,7 @@ function _tryAcquireTelegramLock(): boolean {
      실패하므로 두 프로세스가 동시에 호출해도 한 명만 락 잡음. 이전 구현은
      exists() → write() 사이 race window에서 둘 다 락 잡을 수 있었음. */
   try {
-    try { fs.mkdirSync(path.dirname(lockPath), { recursive: true }); } catch { /* ignore */ }
+    ensureDirSync(path.dirname(lockPath));
     /* 1) 락 파일이 이미 있으면 — ours? stale? */
     if (fs.existsSync(lockPath)) {
       try {
@@ -2964,18 +2917,10 @@ function _calendarWriteConfigPath(): string {
 }
 
 function readCalendarWriteConfig(): CalendarWriteConfig {
-  try {
-    const p = _calendarWriteConfigPath();
-    if (!fs.existsSync(p)) return {};
-    return JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
-  } catch { return {}; }
+  return readJsonSafe<CalendarWriteConfig>(_calendarWriteConfigPath());
 }
 function writeCalendarWriteConfig(cfg: CalendarWriteConfig) {
-  const p = _calendarWriteConfigPath();
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  /* Merge so we never blow away unrelated fields */
-  const cur = readCalendarWriteConfig();
-  fs.writeFileSync(p, JSON.stringify({ ...cur, ...cfg }, null, 2));
+  writeJsonSafe(_calendarWriteConfigPath(), cfg, true);
 }
 function isCalendarWriteConnected(): boolean {
   const c = readCalendarWriteConfig();
@@ -2987,30 +2932,12 @@ function isCalendarWriteConnected(): boolean {
 async function _getCalendarAccessToken(): Promise<string | null> {
   const c = readCalendarWriteConfig();
   if (!c.CLIENT_ID || !c.CLIENT_SECRET || !c.REFRESH_TOKEN) return null;
-  try {
-    const res = await axios.post(
-      'https://oauth2.googleapis.com/token',
-      new URLSearchParams({
-        client_id: c.CLIENT_ID,
-        client_secret: c.CLIENT_SECRET,
-        refresh_token: c.REFRESH_TOKEN,
-        grant_type: 'refresh_token',
-      }).toString(),
-      {
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        timeout: 12000,
-        validateStatus: () => true,
-      }
-    );
-    if (res.status >= 200 && res.status < 300 && res.data?.access_token) {
-      return String(res.data.access_token);
-    }
-    console.warn('[Calendar] token refresh failed:', res.status, res.data);
-    return null;
-  } catch (e: any) {
-    console.warn('[Calendar] token refresh error:', e?.message || e);
-    return null;
-  }
+  const result = await refreshGoogleAccessToken({
+    clientId: c.CLIENT_ID,
+    clientSecret: c.CLIENT_SECRET,
+    refreshToken: c.REFRESH_TOKEN,
+  });
+  return result?.access_token ?? null;
 }
 
 /* Create a calendar event for a tracker task. Best effort — never throws.
@@ -3547,27 +3474,19 @@ var t=setInterval(function(){s--;if(s<=0){clearInterval(t);cd.textContent='닫�
 </body></html>`);
         const port = (server.address() && server.address().port) || 0;
         const redirectUri = `http://localhost:${port}`;
-        /* Exchange code for tokens */
-        axios.post(
-          'https://oauth2.googleapis.com/token',
-          new URLSearchParams({
-            code: code!,
-            client_id: clientId,
-            client_secret: clientSecret,
-            redirect_uri: redirectUri,
-            grant_type: 'authorization_code',
-          }).toString(),
-          {
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            timeout: 12000,
-            validateStatus: () => true,
-          }
-        ).then((r: any) => {
+        /* Exchange code for tokens (shared utility) */
+        exchangeGoogleAuthCode({
+          code: code!,
+          clientId,
+          clientSecret,
+          redirectUri,
+          timeout: 12000,
+        }).then((result) => {
           server.close();
-          if (r.status >= 200 && r.status < 300 && r.data?.refresh_token) {
-            _resolve({ ok: true, accessToken: r.data.access_token || '', refreshToken: r.data.refresh_token });
+          if (result && result.refresh_token) {
+            _resolve({ ok: true, accessToken: result.access_token || '', refreshToken: result.refresh_token });
           } else {
-            _resolve({ ok: false, error: r.data?.error_description || r.data?.error || `HTTP ${r.status}` });
+            _resolve({ ok: false, error: 'Token exchange failed or no refresh_token returned' });
           }
         }).catch((e: any) => {
           server.close();
@@ -4320,15 +4239,12 @@ async function _youtubeCommentReplyDraftBatch(opts: { maxComments?: number; maxP
     /* Office pulse so the user sees youtube agent is working on something
        even when triggered from a button press rather than chat dispatch. */
     try { _activeChatProvider?.pulseAgent?.('youtube', '📺', 4000, '댓글 큐 갱신 중'); } catch { /* ignore */ }
-    const cfgPath = path.join(getCompanyDir(), '_agents', 'youtube', 'config.md');
-    const cfgTxt = _safeReadText(cfgPath);
-    const apiM = cfgTxt.match(/YOUTUBE_API_KEY\s*[:：=]\s*([A-Za-z0-9_\-]+)/);
-    const chM  = cfgTxt.match(/YOUTUBE_CHANNEL_ID\s*[:：=]\s*([A-Za-z0-9_\-]+)/);
-    if (!apiM || !chM) {
+    const ytCfg = loadYoutubeConfig(getCompanyDir());
+    if (!ytCfg.apiKey || !ytCfg.channelId) {
         return { drafted: 0, skipped: 0, reason: 'YOUTUBE_API_KEY 또는 YOUTUBE_CHANNEL_ID 미설정 (`_agents/youtube/config.md`)' };
     }
-    const apiKey = apiM[1];
-    const channelId = chM[1];
+    const apiKey = ytCfg.apiKey;
+    const channelId = ytCfg.channelId;
     const maxComments = opts.maxComments ?? 10;
     const maxPerVideo = opts.maxPerVideo ?? 3;
     /* 1) channel → recent uploads playlist */
@@ -5060,19 +4976,18 @@ function readAgentCustomPrompt(agentId: string): string {
   return extra;
 }
 
-function _safeReadText(p: string): string {
-  try { return fs.readFileSync(p, 'utf-8'); } catch { return ''; }
-}
+/** @deprecated Use `_safeReadTextUtil` (from utils/fs-utils) directly in new code. */
+const _safeReadText = _safeReadTextUtil;
 
 function ensureCompanyStructure(): string {
   const dir = getCompanyDir();
-  fs.mkdirSync(path.join(dir, '_shared'), { recursive: true });
-  fs.mkdirSync(path.join(dir, '_agents'), { recursive: true });
-  fs.mkdirSync(path.join(dir, 'sessions'), { recursive: true });
-  fs.mkdirSync(path.join(dir, 'approvals', 'pending'), { recursive: true });
-  fs.mkdirSync(path.join(dir, 'approvals', 'history'), { recursive: true });
+  ensureDirSync(path.join(dir, '_shared'));
+  ensureDirSync(path.join(dir, '_agents'));
+  ensureDirSync(path.join(dir, 'sessions'));
+  ensureDirSync(path.join(dir, 'approvals', 'pending'));
+  ensureDirSync(path.join(dir, 'approvals', 'history'));
   AGENT_ORDER.forEach(id => {
-    fs.mkdirSync(path.join(dir, '_agents', id), { recursive: true });
+    ensureDirSync(path.join(dir, '_agents', id));
     _seedAgentGoalIfMissing(id);
     _seedAgentToolsIfMissing(id);
     _seedAgentToolsManifestIfMissing(id);
@@ -6485,27 +6400,19 @@ function listAgentTools(agentId: string): AgentTool[] {
 
 function writeToolConfig(agentId: string, toolName: string, config: Record<string, any>) {
   const p = path.join(getCompanyDir(), '_agents', agentId, 'tools', `${toolName}.json`);
-  let existing: Record<string, any> = {};
-  try {
-    if (fs.existsSync(p)) existing = JSON.parse(fs.readFileSync(p, 'utf-8'));
-  } catch { /* malformed — overwrite cleanly */ }
-  fs.writeFileSync(p, JSON.stringify({ ...existing, ...config }, null, 2));
+  writeJsonSafe(p, config, true);
 }
 
 /** Toggle a single tool's enabled flag without disturbing other config values. */
 function setToolEnabled(agentId: string, toolName: string, enabled: boolean) {
   const p = path.join(getCompanyDir(), '_agents', agentId, 'tools', `${toolName}.json`);
-  let config: Record<string, any> = {};
-  try {
-    if (fs.existsSync(p)) config = JSON.parse(fs.readFileSync(p, 'utf-8'));
-  } catch { /* malformed — overwrite */ }
+  const config = readJsonSafe(p);
   if (enabled) {
     delete config._enabled; /* default is enabled, so absence === true */
   } else {
     config._enabled = false;
   }
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, JSON.stringify(config, null, 2));
+  writeJsonSafe(p, config);
 }
 
 /** Catalog of tools each specialist owns or is planned to own. Drives the
@@ -7783,20 +7690,9 @@ function _recoverEngineUrlIfMismatched(context: vscode.ExtensionContext) {
                 await context.globalState.update('engineUrlRecovered', true);
                 return;
             }
-            // Probe both engines to find one that actually has the model.
-            const probe = async (base: string, isLM: boolean): Promise<boolean> => {
-                try {
-                    if (isLM) {
-                        const r = await axios.get(`${base}/v1/models`, { timeout: 1500 });
-                        return Array.isArray(r.data?.data) && r.data.data.some((m: any) => m.id === model);
-                    }
-                    const r = await axios.get(`${base}/api/tags`, { timeout: 1500 });
-                    return Array.isArray(r.data?.models) && r.data.models.some((m: any) => m.name === model);
-                } catch { return false; }
-            };
             let target = '';
-            if (await probe('http://127.0.0.1:1234', true)) target = 'http://127.0.0.1:1234';
-            else if (await probe('http://127.0.0.1:11434', false)) target = 'http://127.0.0.1:11434';
+            if (await probeModelOnEngine(LMSTUDIO_DEFAULT_URL, model, true)) target = LMSTUDIO_DEFAULT_URL;
+            else if (await probeModelOnEngine(OLLAMA_DEFAULT_URL, model, false)) target = OLLAMA_DEFAULT_URL;
             if (target && target !== url) {
                 await cfg.update('ollamaUrl', target, vscode.ConfigurationTarget.Global);
                 console.log(`Connect AI: engine URL recovered → ${target} (model: ${model})`);
@@ -7817,30 +7713,19 @@ function _autoPickInstalledModelIfMissing() {
         try {
             const cfg = vscode.workspace.getConfiguration('connectAiLab');
             const current = (cfg.get<string>('defaultModel') || '').trim();
-            if (current) return; // 사용자가 이미 골랐음 — 절대 건드리지 않음
-            const url = (cfg.get<string>('ollamaUrl') || 'http://127.0.0.1:11434').trim();
-            const isLM = url.includes('1234') || url.includes('/v1');
-            if (isLM) {
-                try {
-                    const r = await axios.get(`${url}/v1/models`, { timeout: 1500 });
-                    const models = (r.data?.data || []) as Array<{ id: string }>;
-                    if (models.length > 0) {
-                        await cfg.update('defaultModel', models[0].id, vscode.ConfigurationTarget.Global);
-                        console.log(`Connect AI: auto-picked LM Studio model → ${models[0].id}`);
-                    }
-                } catch { /* LM Studio 미실행 — 다음 활성화 때 다시 시도 */ }
-            } else {
-                try {
-                    const r = await axios.get(`${url}/api/tags`, { timeout: 1500 });
-                    const models = (r.data?.models || []) as Array<{ name: string; size: number }>;
-                    if (models.length > 0) {
-                        // 가장 작은 모델부터 — 첫 호출 실패 진입 장벽 최소화
-                        models.sort((a, b) => (a.size || 0) - (b.size || 0));
-                        await cfg.update('defaultModel', models[0].name, vscode.ConfigurationTarget.Global);
-                        console.log(`Connect AI: auto-picked Ollama model → ${models[0].name} (${(models[0].size / 1e9).toFixed(2)} GB)`);
-                    }
-                } catch { /* Ollama 미실행 — 다음 활성화 때 다시 시도 */ }
+            if (current) return;
+            const url = (cfg.get<string>('ollamaUrl') || OLLAMA_DEFAULT_URL).trim();
+            const isLM = _isLMStudioEngine(url);
+            const models = isLM
+                ? await queryLMStudioModels(url, 1500)
+                : await queryOllamaModels(url, 1500);
+            if (models.length === 0) return;
+            // Ollama: pick smallest by size; LM Studio: pick first
+            if (!isLM && models.length > 1) {
+                models.sort((a, b) => (a.size || 0) - (b.size || 0));
             }
+            await cfg.update('defaultModel', models[0].id, vscode.ConfigurationTarget.Global);
+            console.log(`Connect AI: auto-picked ${isLM ? 'LM Studio' : 'Ollama'} model → ${models[0].id}`);
         } catch (e) {
             console.error('Connect AI: auto-pick model failed', e);
         }
@@ -7955,34 +7840,28 @@ export function activate(context: vscode.ExtensionContext) {
                 let engineName = '';
                 let modelName = '';
                 
-                // Step 1: AI 엔진 자동 감지
-                try {
-                    const lmRes = await axios.get('http://127.0.0.1:1234/v1/models', { timeout: 2000 });
-                    if (lmRes.data?.data?.length > 0) {
-                        engineName = 'LM Studio';
-                        modelName = lmRes.data.data[0].id;
-                        await vscode.workspace.getConfiguration('connectAiLab').update('ollamaUrl', 'http://127.0.0.1:1234', vscode.ConfigurationTarget.Global);
-                        await vscode.workspace.getConfiguration('connectAiLab').update('defaultModel', modelName, vscode.ConfigurationTarget.Global);
-                    }
-                } catch {}
+                // Step 1: AI 엔진 자동 감지 (shared utility)
+                const lmModels = await queryLMStudioModels(LMSTUDIO_DEFAULT_URL, 2000);
+                if (lmModels.length > 0) {
+                    engineName = 'LM Studio';
+                    modelName = lmModels[0].id;
+                    await vscode.workspace.getConfiguration('connectAiLab').update('ollamaUrl', LMSTUDIO_DEFAULT_URL, vscode.ConfigurationTarget.Global);
+                    await vscode.workspace.getConfiguration('connectAiLab').update('defaultModel', modelName, vscode.ConfigurationTarget.Global);
+                }
 
                 if (!engineName) {
-                    try {
-                        const ollamaRes = await axios.get('http://127.0.0.1:11434/api/tags', { timeout: 2000 });
-                        if (ollamaRes.data?.models?.length > 0) {
-                            engineName = 'Ollama';
-                            modelName = ollamaRes.data.models[0].name;
-                            await vscode.workspace.getConfiguration('connectAiLab').update('ollamaUrl', 'http://127.0.0.1:11434', vscode.ConfigurationTarget.Global);
-                            await vscode.workspace.getConfiguration('connectAiLab').update('defaultModel', modelName, vscode.ConfigurationTarget.Global);
-                        }
-                    } catch {}
+                    const ollamaModels = await queryOllamaModels(OLLAMA_DEFAULT_URL, 2000);
+                    if (ollamaModels.length > 0) {
+                        engineName = 'Ollama';
+                        modelName = ollamaModels[0].id;
+                        await vscode.workspace.getConfiguration('connectAiLab').update('ollamaUrl', OLLAMA_DEFAULT_URL, vscode.ConfigurationTarget.Global);
+                        await vscode.workspace.getConfiguration('connectAiLab').update('defaultModel', modelName, vscode.ConfigurationTarget.Global);
+                    }
                 }
 
                 // Step 2: 두뇌 폴더 자동 생성
                 const brainDir = _getBrainDir();
-                if (!fs.existsSync(brainDir)) {
-                    fs.mkdirSync(brainDir, { recursive: true });
-                }
+                ensureDirSync(brainDir);
 
                 // Step 3: 완료 메시지
                 context.globalState.update('setupComplete', true);
@@ -10505,58 +10384,16 @@ class YouTubeDashboardProvider implements vscode.WebviewViewProvider {
         await this._sendChannelData();
     }
 
-    private _loadCfg(): { apiKey: string; channelId: string } {
-        const cfgPath = path.join(getCompanyDir(), '_agents', 'youtube', 'config.md');
-        const txt = _safeReadText(cfgPath);
-        const apiM = txt.match(/YOUTUBE_API_KEY\s*[:：=]\s*([A-Za-z0-9_\-]+)/);
-        const chM  = txt.match(/YOUTUBE_CHANNEL_ID\s*[:：=]\s*([A-Za-z0-9_\-]+)/);
-        return { apiKey: apiM ? apiM[1] : '', channelId: chM ? chM[1] : '' };
+    private _loadCfg(): YouTubeConfig {
+        return loadYoutubeConfig(getCompanyDir());
     }
 
-    private async _fetchChannelSummary(channelId: string, apiKey: string): Promise<any | null> {
-        try {
-            const r = await axios.get('https://www.googleapis.com/youtube/v3/channels', {
-                params: { part: 'snippet,statistics,contentDetails', id: channelId, key: apiKey },
-                timeout: 10000,
-            });
-            const it = r.data?.items?.[0];
-            if (!it) return null;
-            return {
-                id: channelId,
-                title: it.snippet?.title || '',
-                desc: (it.snippet?.description || '').slice(0, 200),
-                thumb: it.snippet?.thumbnails?.default?.url || '',
-                subs: parseInt(it.statistics?.subscriberCount || '0', 10),
-                views: parseInt(it.statistics?.viewCount || '0', 10),
-                videos: parseInt(it.statistics?.videoCount || '0', 10),
-                uploadsPlaylist: it.contentDetails?.relatedPlaylists?.uploads || '',
-            };
-        } catch { return null; }
+    private async _fetchChannelSummary(channelId: string, apiKey: string): Promise<ChannelSummary | null> {
+        return fetchChannelSummaryUtil(channelId, apiKey, { descMaxLen: 200, thumbPreference: ['default'] });
     }
 
-    private async _fetchRecentVideos(playlistId: string, apiKey: string, max = 5): Promise<any[]> {
-        if (!playlistId) return [];
-        try {
-            const r = await axios.get('https://www.googleapis.com/youtube/v3/playlistItems', {
-                params: { part: 'snippet,contentDetails', playlistId, maxResults: max, key: apiKey },
-                timeout: 10000,
-            });
-            const ids = (r.data?.items || []).map((x: any) => x.contentDetails?.videoId).filter(Boolean);
-            if (ids.length === 0) return [];
-            const stats = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
-                params: { part: 'snippet,statistics', id: ids.join(','), key: apiKey },
-                timeout: 10000,
-            });
-            return (stats.data?.items || []).map((it: any) => ({
-                id: it.id,
-                title: it.snippet?.title || '',
-                thumb: it.snippet?.thumbnails?.medium?.url || it.snippet?.thumbnails?.default?.url || '',
-                views: parseInt(it.statistics?.viewCount || '0', 10),
-                likes: parseInt(it.statistics?.likeCount || '0', 10),
-                comments: parseInt(it.statistics?.commentCount || '0', 10),
-                publishedAt: it.snippet?.publishedAt || '',
-            }));
-        } catch { return []; }
+    private async _fetchRecentVideos(playlistId: string, apiKey: string, max = 5): Promise<VideoSummary[]> {
+        return fetchRecentVideosUtil(playlistId, apiKey, max, { thumbPreference: ['medium', 'default'] });
     }
 
     private async _sendChannelData(): Promise<void> {
@@ -11066,12 +10903,8 @@ class CompanyDashboardPanel {
         try { this._panel.webview.postMessage({ type: 'toast', text, err }); } catch { /* ignore */ }
     }
 
-    private _loadCfg(): { apiKey: string; channelId: string } {
-        const cfgPath = path.join(getCompanyDir(), '_agents', 'youtube', 'config.md');
-        const txt = _safeReadText(cfgPath);
-        const apiM = txt.match(/YOUTUBE_API_KEY\s*[:：=]\s*([A-Za-z0-9_\-]+)/);
-        const chM  = txt.match(/YOUTUBE_CHANNEL_ID\s*[:：=]\s*([A-Za-z0-9_\-]+)/);
-        return { apiKey: apiM ? apiM[1] : '', channelId: chM ? chM[1] : '' };
+    private _loadCfg(): YouTubeConfig {
+        return loadYoutubeConfig(getCompanyDir());
     }
 
     private async _sendState() {
@@ -11304,50 +11137,12 @@ class CompanyDashboardPanel {
         } catch { /* panel disposed */ }
     }
 
-    private async _fetchChannelSummary(channelId: string, apiKey: string): Promise<any | null> {
-        try {
-            const r = await axios.get('https://www.googleapis.com/youtube/v3/channels', {
-                params: { part: 'snippet,statistics,contentDetails', id: channelId, key: apiKey },
-                timeout: 10000,
-            });
-            const it = r.data?.items?.[0];
-            if (!it) return null;
-            return {
-                id: channelId,
-                title: it.snippet?.title || '',
-                desc: (it.snippet?.description || '').slice(0, 240),
-                thumb: it.snippet?.thumbnails?.high?.url || it.snippet?.thumbnails?.default?.url || '',
-                subs: parseInt(it.statistics?.subscriberCount || '0', 10),
-                views: parseInt(it.statistics?.viewCount || '0', 10),
-                videos: parseInt(it.statistics?.videoCount || '0', 10),
-                uploadsPlaylist: it.contentDetails?.relatedPlaylists?.uploads || '',
-            };
-        } catch { return null; }
+    private async _fetchChannelSummary(channelId: string, apiKey: string): Promise<ChannelSummary | null> {
+        return fetchChannelSummaryUtil(channelId, apiKey, { descMaxLen: 240, thumbPreference: ['high', 'default'] });
     }
 
-    private async _fetchRecentVideos(playlistId: string, apiKey: string, max = 6): Promise<any[]> {
-        if (!playlistId) return [];
-        try {
-            const r = await axios.get('https://www.googleapis.com/youtube/v3/playlistItems', {
-                params: { part: 'contentDetails', playlistId, maxResults: max, key: apiKey },
-                timeout: 10000,
-            });
-            const ids = (r.data?.items || []).map((x: any) => x.contentDetails?.videoId).filter(Boolean);
-            if (ids.length === 0) return [];
-            const stats = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
-                params: { part: 'snippet,statistics,contentDetails', id: ids.join(','), key: apiKey },
-                timeout: 10000,
-            });
-            return (stats.data?.items || []).map((it: any) => ({
-                id: it.id,
-                title: it.snippet?.title || '',
-                thumb: it.snippet?.thumbnails?.high?.url || it.snippet?.thumbnails?.medium?.url || it.snippet?.thumbnails?.default?.url || '',
-                views: parseInt(it.statistics?.viewCount || '0', 10),
-                likes: parseInt(it.statistics?.likeCount || '0', 10),
-                comments: parseInt(it.statistics?.commentCount || '0', 10),
-                publishedAt: it.snippet?.publishedAt || '',
-            }));
-        } catch { return []; }
+    private async _fetchRecentVideos(playlistId: string, apiKey: string, max = 6): Promise<VideoSummary[]> {
+        return fetchRecentVideosUtil(playlistId, apiKey, max, { thumbPreference: ['high', 'medium', 'default'] });
     }
 
     private _readCompetitors(): string[] {
@@ -12373,23 +12168,15 @@ async function _ensureYtAccessToken(): Promise<string | null> {
     if (!t.refresh_token) return null;
     const cl = _readYtOAuthClient();
     if (!cl.id || !cl.secret) return null;
-    try {
-        const params = new URLSearchParams({
-            client_id: cl.id,
-            client_secret: cl.secret,
-            refresh_token: t.refresh_token,
-            grant_type: 'refresh_token',
-        });
-        const r = await axios.post('https://oauth2.googleapis.com/token', params.toString(), {
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            timeout: 10000,
-        });
-        const newAt: string = r.data?.access_token;
-        const expiresIn: number = r.data?.expires_in || 3600;
-        if (!newAt) return null;
-        _writeYtOAuthTokens({ ...t, access_token: newAt, expires_at: Date.now() + expiresIn * 1000 });
-        return newAt;
-    } catch { return null; }
+    const result = await refreshGoogleAccessToken({
+        clientId: cl.id,
+        clientSecret: cl.secret,
+        refreshToken: t.refresh_token,
+        timeout: 10000,
+    });
+    if (!result) return null;
+    _writeYtOAuthTokens({ ...t, access_token: result.access_token, expires_at: Date.now() + result.expires_in * 1000 });
+    return result.access_token;
 }
 
 async function startYouTubeOAuthFlow(): Promise<{ ok: boolean; message: string }> {
@@ -12431,21 +12218,23 @@ async function startYouTubeOAuthFlow(): Promise<{ ok: boolean; message: string }
                     if (!resolved) { resolved = true; clearTimeout(timer); try { server?.close(); } catch {} resolve({ ok: false, message: 'OAuth state mismatch' }); }
                     return;
                 }
-                /* exchange code → tokens */
-                const params = new URLSearchParams({
-                    client_id: cl.id,
-                    client_secret: cl.secret,
+                /* exchange code → tokens (shared utility) */
+                const tkResult = await exchangeGoogleAuthCode({
                     code,
-                    redirect_uri: YT_OAUTH_REDIRECT,
-                    grant_type: 'authorization_code',
-                });
-                const tk = await axios.post('https://oauth2.googleapis.com/token', params.toString(), {
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    clientId: cl.id,
+                    clientSecret: cl.secret,
+                    redirectUri: YT_OAUTH_REDIRECT,
                     timeout: 15000,
                 });
-                const at = tk.data?.access_token;
-                const rt = tk.data?.refresh_token;
-                const ein = tk.data?.expires_in || 3600;
+                if (!tkResult) {
+                    res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+                    res.end('<h2>❌ OAuth 토큰 교환 실패</h2>');
+                    if (!resolved) { resolved = true; clearTimeout(timer); try { server?.close(); } catch {} resolve({ ok: false, message: 'Token exchange failed' }); }
+                    return;
+                }
+                const at = tkResult.access_token;
+                const rt = tkResult.refresh_token;
+                const ein = tkResult.expires_in;
                 _writeYtOAuthTokens({ access_token: at, refresh_token: rt, expires_at: Date.now() + ein * 1000 });
                 res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
                 res.end('<!doctype html><html><body style="background:#0a0d12;color:#e6edf3;font-family:sans-serif;text-align:center;padding:60px"><h1 style="color:#00ff41">✅ Connect AI · YouTube 연결 완료</h1><p>이 창을 닫고 안티그래비티로 돌아가세요.</p></body></html>');
