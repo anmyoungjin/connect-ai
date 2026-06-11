@@ -45,7 +45,9 @@ export function _getBrainDir(): string {
         const raw = cfg.get<string>('localBrainPath', '') || '';
         const resolved = _resolvePathInput(raw);
         if (resolved) return resolved;
-    } catch { /* config unavailable in some hot paths — fall through */ }
+    } catch (e: any) {
+        console.warn('[_getBrainDir] config read failed, using default:', e?.message || e);
+    }
     return path.join(os.homedir(), '.connect-ai-brain');
 }
 
@@ -55,7 +57,10 @@ export function _isBrainDirExplicitlySet(): boolean {
         const cfg = vscode.workspace.getConfiguration('connectAiLab');
         const raw = cfg.get<string>('localBrainPath', '') || '';
         return !!raw.trim();
-    } catch { return false; }
+    } catch (e: any) {
+        console.warn('[_isBrainDirExplicitlySet] config read failed:', e?.message || e);
+        return false;
+    }
 }
 
 /** 회사 폴더 위치. settings.json `companyDir` 우선 (별도 위치). 없으면 `<brain>/_company/`. */
@@ -64,6 +69,8 @@ export function getCompanyDir(): string {
         const raw = vscode.workspace.getConfiguration('connectAiLab').get<string>('companyDir', '') || '';
         const resolved = _resolvePathInput(raw);
         if (resolved) return resolved;
-    } catch { /* config unavailable in some hot paths — fall through */ }
+    } catch (e: any) {
+        console.warn('[getCompanyDir] config read failed, using default:', e?.message || e);
+    }
     return path.join(_getBrainDir(), COMPANY_SUBDIR);
 }

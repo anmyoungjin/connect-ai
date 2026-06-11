@@ -944,9 +944,12 @@ async function setCompanyDir(absPath: string) {
   try {
     const cfg = vscode.workspace.getConfiguration('connectAiLab');
     await cfg.update('localBrainPath', absPath, vscode.ConfigurationTarget.Global);
-  } catch {
+  } catch (e: any) {
+    console.warn('[setCompanyDir] config update failed, trying globalState:', e?.message || e);
     if (_extCtx) {
-      try { await _extCtx.globalState.update('localBrainPath', absPath); } catch {}
+      try { await _extCtx.globalState.update('localBrainPath', absPath); } catch (e2: any) {
+        console.warn('[setCompanyDir] globalState fallback also failed:', e2?.message || e2);
+      }
     }
   }
 }
@@ -1027,9 +1030,13 @@ function _migrateCompanyToBrain() {
     if (legacy === path.join(brain, 'Company')) {
       try { fs.rmdirSync(legacy); } catch {}
     }
-    try { cfg.update('companyDir', undefined, vscode.ConfigurationTarget.Global); } catch {}
+    try { cfg.update('companyDir', undefined, vscode.ConfigurationTarget.Global); } catch (e: any) {
+      console.warn('[migration] failed to clear companyDir config:', e?.message || e);
+    }
     if (_extCtx) {
-      try { _extCtx.globalState.update('companyDir', undefined); } catch {}
+      try { _extCtx.globalState.update('companyDir', undefined); } catch (e: any) {
+        console.warn('[migration] failed to clear companyDir globalState:', e?.message || e);
+      }
     }
     console.log(`Connect AI: migrated ${legacy} → ${brain}`);
   } catch (e) {
@@ -1044,7 +1051,9 @@ function getCompanyMetrics(): { tasksCompleted: number, knowledgeInjected: numbe
         if (fs.existsSync(file)) {
             return JSON.parse(fs.readFileSync(file, 'utf8'));
         }
-    } catch { /* fall through to default */ }
+    } catch (e: any) {
+        console.warn('[getCompanyMetrics] failed to read company_state.json:', e?.message || e);
+    }
     return { tasksCompleted: 0, knowledgeInjected: 0, lastSessionDate: '' };
 }
 
@@ -1063,7 +1072,10 @@ function getCompanyDay(): number {
         const now = Date.parse(new Date().toISOString().slice(0, 10) + 'T00:00:00');
         if (!isFinite(start) || !isFinite(now)) return 1;
         return Math.max(1, Math.floor((now - start) / 86400000) + 1);
-    } catch { return 1; }
+    } catch (e: any) {
+        console.warn('[getCompanyDay] failed:', e?.message || e);
+        return 1;
+    }
 }
 
 function updateCompanyMetrics(updates: any) {
@@ -1143,7 +1155,10 @@ function readHiredAgents(): Record<string, { hiredAt: string }> {
     if (!fs.existsSync(p)) return {};
     const data = JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
     return (data && typeof data === 'object') ? data : {};
-  } catch { return {}; }
+  } catch (e: any) {
+    console.warn('[readHiredAgents] failed to read hired.json:', e?.message || e);
+    return {};
+  }
 }
 
 function isAgentHired(id: string): boolean {
@@ -1159,13 +1174,16 @@ function markAgentHired(id: string): boolean {
     try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
     const f = _hiredJsonPath();
     let cur: Record<string, any> = {};
-    try { cur = JSON.parse(fs.readFileSync(f, 'utf-8') || '{}'); } catch { /* malformed */ }
+    try { cur = JSON.parse(fs.readFileSync(f, 'utf-8') || '{}'); } catch { /* malformed — start fresh */ }
     cur[id] = { hiredAt: new Date().toISOString() };
     fs.writeFileSync(f, JSON.stringify(cur, null, 2));
     /* PIN 통과한 에이전트는 자동으로 active 등록 */
     setAgentActive(id, true);
     return true;
-  } catch { return false; }
+  } catch (e: any) {
+    console.warn(`[markAgentHired] failed to persist hire for '${id}':`, e?.message || e);
+    return false;
+  }
 }
 
 /* v2.89.107 — 활성 상태 영구 저장. active.json 의 형식:
@@ -1245,7 +1263,10 @@ function readActiveAgents(): Record<string, { activatedAt: string }> {
       }
     }
     return data;
-  } catch { return {}; }
+  } catch (e: any) {
+    console.warn('[readActiveAgents] failed to read active.json:', e?.message || e);
+    return {};
+  }
 }
 
 /* 핵심 헬퍼: 에이전트가 현재 사용 가능한지.
@@ -1269,7 +1290,7 @@ function setAgentActive(id: string, active: boolean): boolean {
     try { fs.mkdirSync(dir, { recursive: true }); } catch { /* exists */ }
     const f = _activeJsonPath();
     let cur: Record<string, any> = {};
-    try { cur = JSON.parse(fs.readFileSync(f, 'utf-8') || '{}'); } catch { /* malformed */ }
+    try { cur = JSON.parse(fs.readFileSync(f, 'utf-8') || '{}'); } catch { /* malformed — start fresh */ }
     if (active) {
       cur[id] = { activatedAt: new Date().toISOString() };
     } else {
@@ -1278,7 +1299,10 @@ function setAgentActive(id: string, active: boolean): boolean {
     cur._migrated = true;
     fs.writeFileSync(f, JSON.stringify(cur, null, 2));
     return true;
-  } catch { return false; }
+  } catch (e: any) {
+    console.warn(`[setAgentActive] failed to persist active state for '${id}':`, e?.message || e);
+    return false;
+  }
 }
 
 /* 에이전트가 사용자 토글 가능한지 (UI에서 설명용) */
@@ -1340,7 +1364,10 @@ function readAgentModelMap(): Record<string, string> {
     if (!fs.existsSync(p)) return {};
     const data = JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
     return (data && typeof data === 'object') ? data : {};
-  } catch { return {}; }
+  } catch (e: any) {
+    console.warn('[readAgentModelMap] failed to read agent_models.json:', e?.message || e);
+    return {};
+  }
 }
 function writeAgentModelMap(map: Record<string, string>) {
   try {
@@ -1609,7 +1636,9 @@ function readTelegramConfig(): { token: string; chatId: string } {
       token = String(cfg.TELEGRAM_BOT_TOKEN || '').trim();
       chatId = String(cfg.TELEGRAM_CHAT_ID || '').trim();
     }
-  } catch { /* ignore malformed JSON, fall through */ }
+  } catch (e: any) {
+    console.warn('[readTelegramConfig] failed to parse telegram_setup.json:', e?.message || e);
+  }
   if (!token || !chatId) {
     const cfgPath = path.join(dir, '_agents', 'secretary', 'config.md');
     const txt = _safeReadText(cfgPath);
@@ -1700,7 +1729,10 @@ async function sendTelegramLong(text: string): Promise<boolean> {
         }, { timeout: 10000, validateStatus: () => true });
         ok = r2.status >= 200 && r2.status < 300;
       }
-    } catch { ok = false; }
+    } catch (e: any) {
+      console.warn('[sendTelegramLong] chunk send failed:', e?.message || e);
+      ok = false;
+    }
     if (!ok) allOk = false;
     /* Throttle ~25/s globally; we send a few in a row, sleep just enough */
     if (i < chunks.length - 1) await new Promise(r => setTimeout(r, 350));
@@ -1717,7 +1749,9 @@ async function sendTelegramTyping(): Promise<void> {
     await axios.post(`https://api.telegram.org/bot${token}/sendChatAction`, {
       chat_id: chatId, action: 'typing'
     }, { timeout: 4000, validateStatus: () => true });
-  } catch { /* ignore */ }
+  } catch (e: any) {
+    console.warn('[sendTelegramTyping] failed:', e?.message || e);
+  }
 }
 
 // ============================================================
@@ -1904,7 +1938,9 @@ function _readTelegramOffset(): number {
 function _writeTelegramOffset(offset: number) {
   try {
     fs.writeFileSync(_telegramOffsetPath(), JSON.stringify({ offset, ts: Date.now() }));
-  } catch { /* ignore */ }
+  } catch (e: any) {
+    console.warn('[_writeTelegramOffset] failed to persist offset:', e?.message || e);
+  }
 }
 function _tryAcquireTelegramLock(): boolean {
   const lockPath = _telegramLockPath();
@@ -2795,7 +2831,10 @@ function readReportSchedule(): { entries: ReportScheduleEntry[] } {
         if (!fs.existsSync(p)) return { entries: [] };
         const data = JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
         return { entries: Array.isArray(data.entries) ? data.entries : [] };
-    } catch { return { entries: [] }; }
+    } catch (e: any) {
+        console.warn('[readReportSchedule] failed to read schedule:', e?.message || e);
+        return { entries: [] };
+    }
 }
 function writeReportSchedule(s: { entries: ReportScheduleEntry[] }) {
     try {
@@ -2893,7 +2932,9 @@ function startTelegramPolling() {
             const updates = res.data?.result || [];
             for (const u of updates) {
                 _telegramPollOffset = (u.update_id || 0) + 1;
-                try { _extCtx?.globalState.update('telegramPollOffset', _telegramPollOffset); } catch {}
+                try { _extCtx?.globalState.update('telegramPollOffset', _telegramPollOffset); } catch (e: any) {
+                    console.warn('[Telegram] failed to persist poll offset:', e?.message || e);
+                }
                 /* v2.89.24 — 유저 레벨 파일에도 즉시 commit. 다른 창이 다음 tick에 이걸 읽어서
                    같은 update 두 번 처리하지 않게. */
                 _writeTelegramOffset(_telegramPollOffset);
@@ -2905,7 +2946,9 @@ function startTelegramPolling() {
                 if (!text) continue;
                 try { await handleTelegramCommand(text); }
                 catch (e: any) {
-                    try { await sendTelegramReport(`⚠️ 명령 처리 중 오류: ${e?.message || e}`); } catch {}
+                    try { await sendTelegramReport(`⚠️ 명령 처리 중 오류: ${e?.message || e}`); } catch (e2: any) {
+                    console.warn('[Telegram] failed to send error report:', e2?.message || e2);
+                }
                 }
             }
         } catch (e: any) {
@@ -2913,7 +2956,10 @@ function startTelegramPolling() {
                 console.warn('[Telegram] 401 — bot token rejected. Stopping polling until config changes.');
                 stopTelegramPolling();
             }
-            // Other errors (network, 5xx) silently retry next tick.
+            // Other errors (network, 5xx) — log and retry next tick.
+            if (e?.response?.status !== 401) {
+                console.warn('[Telegram] poll error (will retry):', e?.message || e);
+            }
         } finally {
             _telegramPolling = false;
         }
@@ -2968,7 +3014,10 @@ function readCalendarWriteConfig(): CalendarWriteConfig {
     const p = _calendarWriteConfigPath();
     if (!fs.existsSync(p)) return {};
     return JSON.parse(fs.readFileSync(p, 'utf-8') || '{}');
-  } catch { return {}; }
+  } catch (e: any) {
+    console.warn('[readCalendarWriteConfig] failed to parse config:', e?.message || e);
+    return {};
+  }
 }
 function writeCalendarWriteConfig(cfg: CalendarWriteConfig) {
   const p = _calendarWriteConfigPath();
@@ -3110,7 +3159,10 @@ async function updateCalendarEventForTask(task: TrackerTask): Promise<boolean> {
       }
     );
     return r.status >= 200 && r.status < 300;
-  } catch { return false; }
+  } catch (e: any) {
+    console.warn('[syncTrackerToCalendar] calendar patch failed:', e?.message || e);
+    return false;
+  }
 }
 
 /* Delete a calendar event by id. Used when a tracker task is cancelled
@@ -3130,7 +3182,10 @@ async function deleteCalendarEvent(eventId: string): Promise<boolean> {
       }
     );
     return r.status >= 200 && r.status < 300;
-  } catch { return false; }
+  } catch (e: any) {
+    console.warn(`[deleteCalendarEvent] failed for event '${eventId}':`, e?.message || e);
+    return false;
+  }
 }
 
 /* PATCH an existing calendar event — partial update (only the fields we send
@@ -3179,7 +3234,10 @@ async function patchCalendarEvent(eventId: string, opts: {
       };
     }
     return null;
-  } catch { return null; }
+  } catch (e: any) {
+    console.warn(`[patchCalendarEvent] failed for event '${eventId}':`, e?.message || e);
+    return null;
+  }
 }
 
 /* Create a free-form calendar event (not tied to a tracker task). Used by
@@ -3228,7 +3286,10 @@ async function createCalendarEventDirect(opts: {
       return { eventId: String(r.data.id), htmlLink: r.data.htmlLink, startIso, endIso };
     }
     return null;
-  } catch { return null; }
+  } catch (e: any) {
+    console.warn('[createCalendarEventDirect] failed:', e?.message || e);
+    return null;
+  }
 }
 
 /* Find calendar events matching a fuzzy query (used by Secretary when user
@@ -3264,7 +3325,10 @@ async function findCalendarEvents(opts: {
       endIso: String(ev.end?.dateTime || ev.end?.date || ''),
       htmlLink: ev.htmlLink,
     }));
-  } catch { return []; }
+  } catch (e: any) {
+    console.warn('[findCalendarEvents] failed:', e?.message || e);
+    return [];
+  }
 }
 
 /* List upcoming events via OAuth + write to _shared/calendar_cache.md so
@@ -3952,7 +4016,10 @@ function readTracker(): { tasks: TrackerTask[] } {
     const raw = fs.readFileSync(p, 'utf-8');
     const parsed = JSON.parse(raw || '{}');
     return { tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [] };
-  } catch { return { tasks: [] }; }
+  } catch (e: any) {
+    console.warn('[readTracker] failed to read tracker.json:', e?.message || e);
+    return { tasks: [] };
+  }
 }
 
 /* Module-level event emitter so the sidebar Task TreeView auto-refreshes
@@ -4414,7 +4481,9 @@ function writeTracker(t: { tasks: TrackerTask[] }) {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(_trackerPath(), JSON.stringify(t, null, 2));
     try { _trackerChangeEmitter.fire(); } catch { /* no listeners — fine */ }
-  } catch { /* never let tracker errors break flow */ }
+  } catch (e: any) {
+    console.warn('[writeTracker] failed to persist tracker.json:', e?.message || e);
+  }
 }
 
 function _trackerNewId(): string {
@@ -7278,7 +7347,9 @@ function appendConversationLog(entry: { speaker: string; emoji?: string; section
     const sectionLine = entry.section ? ` · _${entry.section}_` : '';
     const block = `\n## [${ts}] ${emoji} **${entry.speaker}**${sectionLine}\n\n${entry.body}\n`;
     fs.appendFileSync(dayFile, block);
-  } catch { /* logging must never break the flow */ }
+  } catch (e: any) {
+    console.warn('[appendConversationLog] failed to write conversation log:', e?.message || e);
+  }
 }
 
 /** Read the last N chars (across today + yesterday) of the conversation log
@@ -7294,13 +7365,14 @@ function readRecentConversations(maxChars = 2500): string {
     for (const day of [yesterday, today]) {
       const f = path.join(convDir, `${day}.md`);
       if (fs.existsSync(f)) {
-        try { combined += fs.readFileSync(f, 'utf-8'); } catch { /* ignore */ }
+        try { combined += fs.readFileSync(f, 'utf-8'); } catch (e: any) { console.warn(`[readRecentConversations] failed to read ${day}.md:`, e?.message || e); }
       }
     }
     if (!combined) return '';
     const tail = combined.slice(-maxChars);
     return `\n\n[최근 회사 대화 요약 (참고용)]\n${tail}\n`;
-  } catch {
+  } catch (e: any) {
+    console.warn('[readRecentConversations] failed:', e?.message || e);
     return '';
   }
 }
@@ -7744,6 +7816,7 @@ async function _safeGitAutoSyncCompany(commitMsg: string, provider: any = null) 
         notify(`☁️ **[회사 백업]** ${path.basename(companyDir)} → ${cleanRepo.replace(/^https:\/\/[^@]+@/, 'https://')}`);
     } catch (e: any) {
         console.error('Company Git Auto-Sync Failed:', e);
+        notify(`⚠️ **[회사 GitHub Sync 오류]** ${e?.message || e}`);
     } finally {
         _companySyncRunning = false;
     }
@@ -10587,7 +10660,10 @@ class YouTubeDashboardProvider implements vscode.WebviewViewProvider {
         if (oauthConnected) {
             try {
                 analytics = await fetchYouTubeAnalyticsSummary();
-            } catch { analytics = { error: 'Analytics 호출 실패' }; }
+            } catch (e: any) {
+                console.warn('[YouTube] Analytics fetch failed:', e?.message || e);
+                analytics = { error: `Analytics 호출 실패: ${e?.message || e}` };
+            }
         }
         this._view.webview.postMessage({
             type: 'state',
@@ -12338,7 +12414,9 @@ function _readYtOAuthClient(): { id: string; secret: string } {
             const secret = String(cfg[YT_OAUTH_CLIENT_SECRET_KEY] || '').trim();
             if (id && secret) return { id, secret };
         }
-    } catch { /* malformed — fall through */ }
+    } catch (e: any) {
+        console.warn('[_readYtOAuthClient] failed to parse youtube_account.json:', e?.message || e);
+    }
     /* Fallback: legacy config.md */
     const txt = _safeReadText(path.join(getCompanyDir(), '_agents', 'youtube', 'config.md'));
     const idM = txt.match(new RegExp(YT_OAUTH_CLIENT_ID_KEY + '\\s*[:：=]\\s*([^\\s]+)'));
@@ -12351,14 +12429,19 @@ function _readYtOAuthTokens(): { access_token?: string; refresh_token?: string; 
         const txt = _safeReadText(_ytOAuthTokenPath());
         if (!txt.trim()) return null;
         return JSON.parse(txt);
-    } catch { return null; }
+    } catch (e: any) {
+        console.warn('[_readYtOAuthTokens] failed to parse OAuth tokens:', e?.message || e);
+        return null;
+    }
 }
 
 function _writeYtOAuthTokens(t: { access_token?: string; refresh_token?: string; expires_at?: number }) {
     try {
         fs.mkdirSync(path.dirname(_ytOAuthTokenPath()), { recursive: true });
         fs.writeFileSync(_ytOAuthTokenPath(), JSON.stringify(t, null, 2));
-    } catch { /* ignore */ }
+    } catch (e: any) {
+        console.warn('[_writeYtOAuthTokens] failed to persist OAuth tokens:', e?.message || e);
+    }
 }
 
 function isYoutubeOAuthConnected(): boolean {
@@ -12389,7 +12472,10 @@ async function _ensureYtAccessToken(): Promise<string | null> {
         if (!newAt) return null;
         _writeYtOAuthTokens({ ...t, access_token: newAt, expires_at: Date.now() + expiresIn * 1000 });
         return newAt;
-    } catch { return null; }
+    } catch (e: any) {
+        console.warn('[YouTube OAuth] token refresh failed:', e?.message || e);
+        return null;
+    }
 }
 
 async function startYouTubeOAuthFlow(): Promise<{ ok: boolean; message: string }> {
@@ -12500,7 +12586,9 @@ async function fetchYouTubeAnalyticsSummary(): Promise<any> {
             headers, timeout: 12000,
         });
         topSources = (r.data?.rows || []).map((rr: any) => ({ source: String(rr[0]), views: Number(rr[1]) }));
-    } catch { /* ignore */ }
+    } catch (e: any) {
+        console.warn('[YouTube Analytics] traffic sources fetch failed:', e?.message || e);
+    }
     /* 3) top countries */
     let topCountries: Array<{ country: string; views: number }> = [];
     try {
@@ -12509,7 +12597,9 @@ async function fetchYouTubeAnalyticsSummary(): Promise<any> {
             headers, timeout: 12000,
         });
         topCountries = (r.data?.rows || []).map((rr: any) => ({ country: String(rr[0]), views: Number(rr[1]) }));
-    } catch { /* ignore */ }
+    } catch (e: any) {
+        console.warn('[YouTube Analytics] top countries fetch failed:', e?.message || e);
+    }
     return {
         views: get('views') || 0,
         estimatedMinutesWatched: get('estimatedMinutesWatched') || 0,
